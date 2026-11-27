@@ -1,0 +1,575 @@
+{\rtf1\ansi\ansicpg1252\cocoartf2870
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+{\colortbl;\red255\green255\blue255;}
+{\*\expandedcolortbl;;}
+\paperw11900\paperh16840\margl1440\margr1440\vieww28600\viewh18000\viewkind0
+\pard\tx720\tx1440\tx2160\tx2880\tx3600\tx4320\tx5040\tx5760\tx6480\tx7200\tx7920\tx8640\pardirnatural\partightenfactor0
+
+\f0\fs24 \cf0 #include <WiFi.h>\
+#include <WebServer.h>\
+#include <Wire.h>\
+#include <Adafruit_MPU6050.h>\
+#include <Adafruit_Sensor.h>\
+#include "MAX30105.h"\
+#include "heartRate.h"\
+\
+// --- Laptop Dashboard Wi-Fi Settings ---\
+const char* AP_SSID = "AntiSleep_Guard";\
+const char* AP_PASS = "12345678";\
+\
+// --- ESP32 Pin Connections ---\
+const int IR_PIN        = 4;   // D4  -> IR Eye-Blink Sensor (O)\
+const int GREEN_LED_PIN = 5;   // D5  -> Green Safe LED (+ long leg)\
+const int BUZZER_PIN    = 18;  // D18 -> Buzzer (+ red wire)\
+const int RED_LED_PIN   = 19;  // D19 -> Red Warning LED (+ long leg)\
+\
+// --- Alert Thresholds ---\
+const unsigned long EYE_CLOSED_LIMIT_MS   = 3000; // Buzzer beeps after 3.0 seconds closed\
+const float HEAD_TILT_LIMIT_DEG           = 45.0; // Warning when head tilt > 45.0 degrees\
+const unsigned long TABLE_STANDBY_DELAY_MS = 6000; // Auto-standby after 6s motionless on table\
+\
+WebServer server(80);\
+Adafruit_MPU6050 mpu;\
+MAX30105 particleSensor;\
+\
+// Sensor Availability Flags\
+bool mpuReady = false;\
+bool mpuUseAdafruit = false;\
+byte mpuAddr = 0x68;\
+bool maxReady = false;\
+\
+// Eye Sensor Variables (Default: HIGH = Eye Closed, LOW = Eye Open / Resting)\
+bool irInvertMode = false;\
+bool eyeClosed = false;\
+unsigned long eyeClosedStart = 0;\
+float eyeClosedSec = 0.0f;\
+\
+// MPU6050 3D Vector, Motion & Smooth Tilt Variables\
+float baseX = 0.0f, baseY = 0.0f, baseZ = 1.0f;\
+float filtX = 0.0f, filtY = 0.0f, filtZ = 1.0f;\
+float prevAx = 0.0f, prevAy = 0.0f, prevAz = 9.8f;\
+float smoothTilt = 0.0f;\
+float headTiltDeg = 0.0f;\
+bool calibrateRequested = false;\
+\
+// Auto Table-Standby (Wearing Detection)\
+bool autoStandbyEnabled = true;\
+bool glassesOnTable = false;\
+unsigned long lastMotionTime = 0;\
+unsigned long autoCalibrateAt = 0;\
+\
+// MAX30102 Heart Rate Variables\
+const byte RATE_SIZE = 4;\
+byte rates[RATE_SIZE];\
+byte rateSpot = 0;\
+long lastBeat = 0;\
+float beatsPerMinute = 0.0f;\
+int beatAvg = 0;\
+long irHeartVal = 0;\
+bool fingerDetected = false;\
+\
+// Output & Status Variables\
+bool redLedOn = false;\
+bool buzzerOn = false;\
+bool greenLedOn = true;\
+String systemStatus = "SAFE - NORMAL (GREEN LED ON)";\
+unsigned long manualTestUntil = 0;\
+unsigned long lastIrCheck = 0;\
+unsigned long lastMpuCheck = 0;\
+\
+// --- Laptop Web Dashboard ---\
+const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(\
+<!DOCTYPE html>\
+<html lang="en">\
+<head>\
+<meta charset="UTF-8">\
+<meta name="viewport" content="width=device-width, initial-scale=1.0">\
+<title>Smart Anti-Sleep Driving Alert Dashboard</title>\
+<style>\
+  * \{ box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; margin: 0; padding: 0; \}\
+  body \{ background: #0f172a; color: #f8fafc; padding: 20px; \}\
+  .wrap \{ max-width: 1000px; margin: auto; \}\
+  header \{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 10px; \}\
+  h1 \{ font-size: 1.4rem; color: #38bdf8; \}\
+  .badge \{ background: #064e3b; color: #34d399; padding: 6px 12px; border-radius: 20px; font-size: 0.85rem; font-weight: 700; \}\
+  .alert-box \{ padding: 20px; border-radius: 12px; text-align: center; font-size: 1.25rem; font-weight: 800; margin-bottom: 18px; \}\
+  .safe \{ background: #065f46; border: 2px solid #10b981; color: #d1fae5; \}\
+  .standby \{ background: #334155; border: 2px solid #94a3b8; color: #e2e8f0; \}\
+  .caution \{ background: #92400e; border: 2px solid #f59e0b; color: #fef3c7; \}\
+  .danger \{ background: #991b1b; border: 2px solid #ef4444; color: #fee2e2; animation: blink 0.5s infinite alternate; \}\
+  @keyframes blink \{ from \{ opacity: 1; \} to \{ opacity: 0.75; \} \}\
+  .cards \{ display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 18px; \}\
+  .card \{ background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 16px; \}\
+  .title \{ color: #94a3b8; font-size: 0.85rem; margin-bottom: 6px; \}\
+  .value \{ font-size: 1.9rem; font-weight: 700; \}\
+  .note \{ color: #64748b; font-size: 0.8rem; margin-top: 4px; \}\
+  .actions \{ display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; \}\
+  button \{ padding: 11px 16px; border: none; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 0.9rem; \}\
+  .btn-blue \{ background: #2563eb; color: #fff; \}\
+  .btn-cyan \{ background: #0284c7; color: #fff; \}\
+  .btn-purple \{ background: #7c3aed; color: #fff; \}\
+  .btn-amber \{ background: #d97706; color: #fff; \}\
+  .btn-green \{ background: #059669; color: #fff; margin-left: auto; \}\
+  table \{ width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 10px; overflow: hidden; font-size: 0.85rem; \}\
+  th, td \{ padding: 10px 12px; text-align: left; border-bottom: 1px solid #334155; \}\
+  th \{ background: #020617; color: #94a3b8; \}\
+</style>\
+</head>\
+<body>\
+<div class="wrap">\
+  <header>\
+    <h1>Smart Anti-Sleep Driving System</h1>\
+    <span class="badge" id="statusBadge">CONNECTED (LIVE)</span>\
+  </header>\
+\
+  <div id="alertBanner" class="alert-box safe">SAFE - NORMAL (GREEN LED ON)</div>\
+\
+  <div class="cards">\
+    <div class="card">\
+      <div class="title">IR Eye Sensor</div>\
+      <div class="value" id="eyeTxt">OPEN</div>\
+      <div class="note">Closed Time: <span id="eyeTimer">0.0</span> s (Buzzer at 3.0 s)</div>\
+    </div>\
+    <div class="card">\
+      <div class="title">MPU6050 Head Tilt</div>\
+      <div class="value"><span id="tiltVal">0.0</span>&deg;</div>\
+      <div class="note" id="mpuNote">Warning Limit: &gt; 45.0&deg;</div>\
+    </div>\
+    <div class="card">\
+      <div class="title">MAX30102 Heart Rate</div>\
+      <div class="value"><span id="bpmVal">0</span> BPM</div>\
+      <div class="note" id="fingerNote">Place finger on sensor</div>\
+    </div>\
+    <div class="card">\
+      <div class="title">Drive Data Records</div>\
+      <div class="value" id="recCount">0</div>\
+      <div class="note">Ready for Google Drive CSV</div>\
+    </div>\
+  </div>\
+\
+  <div class="actions">\
+    <button class="btn-blue" onclick="fetch('/calibrate')">Set Normal Head (0&deg;)</button>\
+    <button class="btn-cyan" id="standbyBtn" onclick="fetch('/standby')">Auto Table-Standby: ON</button>\
+    <button class="btn-purple" onclick="fetch('/invert')">Invert Eye Sensor</button>\
+    <button class="btn-amber" onclick="fetch('/test')">Test Red LED &amp; Buzzer</button>\
+    <button class="btn-green" onclick="downloadDriveCSV()">Download CSV for Google Drive</button>\
+  </div>\
+\
+  <table>\
+    <thead>\
+      <tr><th>Time</th><th>Eye State</th><th>Closed (sec)</th><th>Head Tilt (&deg;)</th><th>Pulse (BPM)</th><th>System Status</th></tr>\
+    </thead>\
+    <tbody id="logTable"></tbody>\
+  </table>\
+</div>\
+\
+<script>\
+let records = [["Timestamp", "Eye_State", "Eye_Closed_Sec", "Head_Tilt_Deg", "Heart_Rate_BPM", "System_Status"]];\
+\
+async function updateDashboard() \{\
+  try \{\
+    const res = await fetch('/data');\
+    const d = await res.json();\
+\
+    const badge = document.getElementById('statusBadge');\
+    badge.innerText = 'CONNECTED (LIVE)';\
+    badge.style.background = '#064e3b';\
+    badge.style.color = '#34d399';\
+\
+    const standbyBtn = document.getElementById('standbyBtn');\
+    standbyBtn.innerText = d.autoStandby ? 'Auto Table-Standby: ON' : 'Auto Table-Standby: OFF';\
+    standbyBtn.style.background = d.autoStandby ? '#0284c7' : '#475569';\
+\
+    document.getElementById('eyeTxt').innerText = d.eyeClosed ? 'CLOSED' : 'OPEN';\
+    document.getElementById('eyeTxt').style.color = d.eyeClosed ? '#f87171' : '#34d399';\
+    document.getElementById('eyeTimer').innerText = d.eyeSec.toFixed(1);\
+\
+    document.getElementById('tiltVal').innerText = d.tilt.toFixed(1);\
+    document.getElementById('tiltVal').style.color = (d.tilt > 45.0 && !d.onTable) ? '#f87171' : '#f8fafc';\
+    if (!d.mpuOk) \{\
+      document.getElementById('mpuNote').innerText = 'MPU6050 offline - check wiring';\
+    \} else if (d.onTable) \{\
+      document.getElementById('mpuNote').innerText = 'Glasses on table (Pick up to activate)';\
+    \} else \{\
+      document.getElementById('mpuNote').innerText = 'Warning Limit: > 45.0\'b0 (Wearing)';\
+    \}\
+\
+    document.getElementById('bpmVal').innerText = d.bpm;\
+    document.getElementById('fingerNote').innerText = d.finger ? 'Finger detected - Measuring pulse' : 'Place finger on sensor';\
+\
+    const banner = document.getElementById('alertBanner');\
+    if (d.buzzer) \{\
+      banner.className = 'alert-box danger';\
+      banner.innerText = d.status;\
+    \} else if (d.redLed) \{\
+      banner.className = 'alert-box caution';\
+      banner.innerText = d.status;\
+    \} else if (d.onTable) \{\
+      banner.className = 'alert-box standby';\
+      banner.innerText = d.status;\
+    \} else \{\
+      banner.className = 'alert-box safe';\
+      banner.innerText = d.status;\
+    \}\
+\
+    const timeStr = new Date().toLocaleTimeString();\
+    const eyeStr = d.eyeClosed ? 'CLOSED' : 'OPEN';\
+    records.push([timeStr, eyeStr, d.eyeSec.toFixed(1), d.tilt.toFixed(1), d.bpm, d.status]);\
+    document.getElementById('recCount').innerText = records.length - 1;\
+\
+    const tbody = document.getElementById('logTable');\
+    const tr = `<tr><td>$\{timeStr\}</td><td>$\{eyeStr\}</td><td>$\{d.eyeSec.toFixed(1)\}</td><td>$\{d.tilt.toFixed(1)\}</td><td>$\{d.bpm\}</td><td>$\{d.status\}</td></tr>`;\
+    tbody.insertAdjacentHTML('afterbegin', tr);\
+    if (tbody.rows.length > 10) tbody.deleteRow(10);\
+  \} catch (err) \{\
+    const badge = document.getElementById('statusBadge');\
+    badge.innerText = 'RECONNECTING...';\
+    badge.style.background = '#78350f';\
+    badge.style.color = '#fcd34d';\
+  \}\
+\}\
+\
+function downloadDriveCSV() \{\
+  const csvData = records.map(row => row.join(",")).join("\\n");\
+  const blob = new Blob([csvData], \{ type: "text/csv;charset=utf-8;" \});\
+  const link = document.createElement("a");\
+  link.href = URL.createObjectURL(blob);\
+  const dateTag = new Date().toISOString().slice(0, 10);\
+  link.download = "AntiSleep_Driver_Data_" + dateTag + ".csv";\
+  document.body.appendChild(link);\
+  link.click();\
+  document.body.removeChild(link);\
+\}\
+\
+setInterval(updateDashboard, 500);\
+</script>\
+</body>\
+</html>\
+)rawliteral";\
+\
+// Read accelerometer in consistent m/s^2 units (genuine & clone MPU6050)\
+bool readAccelVector(float &ax, float &ay, float &az) \{\
+  if (mpuUseAdafruit) \{\
+    sensors_event_t a, g, temp;\
+    mpu.getEvent(&a, &g, &temp);\
+    ax = a.acceleration.x;\
+    ay = a.acceleration.y;\
+    az = a.acceleration.z;\
+    return true;\
+  \} else \{\
+    Wire.beginTransmission(mpuAddr);\
+    Wire.write(0x3B);\
+    if (Wire.endTransmission(false) != 0) return false;\
+    if (Wire.requestFrom(mpuAddr, (uint8_t)6, (uint8_t)true) != 6) return false;\
+    int16_t rx = (Wire.read() << 8) | Wire.read();\
+    int16_t ry = (Wire.read() << 8) | Wire.read();\
+    int16_t rz = (Wire.read() << 8) | Wire.read();\
+    ax = (float)rx / 1670.0f;\
+    ay = (float)ry / 1670.0f;\
+    az = (float)rz / 1670.0f;\
+    return true;\
+  \}\
+\}\
+\
+void calibrateNormalHead() \{\
+  if (!mpuReady) return;\
+  float sumX = 0.0f, sumY = 0.0f, sumZ = 0.0f;\
+  int validCount = 0;\
+\
+  for (int i = 0; i < 25; i++) \{\
+    float ax, ay, az;\
+    if (readAccelVector(ax, ay, az)) \{\
+      sumX += ax;\
+      sumY += ay;\
+      sumZ += az;\
+      validCount++;\
+    \}\
+    delay(10);\
+  \}\
+\
+  if (validCount > 0) \{\
+    float mag = sqrtf(sumX * sumX + sumY * sumY + sumZ * sumZ);\
+    if (mag > 0.001f) \{\
+      baseX = sumX / mag;\
+      baseY = sumY / mag;\
+      baseZ = sumZ / mag;\
+      filtX = sumX / validCount;\
+      filtY = sumY / validCount;\
+      filtZ = sumZ / validCount;\
+      prevAx = filtX;\
+      prevAy = filtY;\
+      prevAz = filtZ;\
+      smoothTilt = 0.0f;\
+      headTiltDeg = 0.0f;\
+    \}\
+  \}\
+\}\
+\
+void handleRoot() \{\
+  server.send_P(200, "text/html", DASHBOARD_HTML);\
+\}\
+\
+void handleData() \{\
+  String json = "\{";\
+  json += "\\"eyeClosed\\":" + String(eyeClosed ? "true" : "false") + ",";\
+  json += "\\"eyeSec\\":" + String(eyeClosedSec, 1) + ",";\
+  json += "\\"tilt\\":" + String(headTiltDeg, 1) + ",";\
+  json += "\\"mpuOk\\":" + String(mpuReady ? "true" : "false") + ",";\
+  json += "\\"onTable\\":" + String(glassesOnTable ? "true" : "false") + ",";\
+  json += "\\"autoStandby\\":" + String(autoStandbyEnabled ? "true" : "false") + ",";\
+  json += "\\"bpm\\":" + String(beatAvg) + ",";\
+  json += "\\"finger\\":" + String(fingerDetected ? "true" : "false") + ",";\
+  json += "\\"redLed\\":" + String(redLedOn ? "true" : "false") + ",";\
+  json += "\\"buzzer\\":" + String(buzzerOn ? "true" : "false") + ",";\
+  json += "\\"status\\":\\"" + systemStatus + "\\"";\
+  json += "\}";\
+  server.send(200, "application/json", json);\
+\}\
+\
+void handleCalibrate() \{\
+  glassesOnTable = false;\
+  lastMotionTime = millis();\
+  calibrateRequested = true;\
+  server.send(200, "text/plain", "Calibrating");\
+\}\
+\
+void handleToggleStandby() \{\
+  autoStandbyEnabled = !autoStandbyEnabled;\
+  if (!autoStandbyEnabled) glassesOnTable = false;\
+  server.send(200, "text/plain", "Standby Setting Updated");\
+\}\
+\
+void handleInvertIr() \{\
+  irInvertMode = !irInvertMode;\
+  eyeClosed = false;\
+  eyeClosedStart = 0;\
+  eyeClosedSec = 0.0f;\
+  server.send(200, "text/plain", "IR Polarity Inverted");\
+\}\
+\
+void handleManualTest() \{\
+  manualTestUntil = millis() + 2000;\
+  server.send(200, "text/plain", "Testing Red LED & Buzzer");\
+\}\
+\
+void setup() \{\
+  Serial.begin(115200);\
+\
+  pinMode(IR_PIN, INPUT);\
+  pinMode(GREEN_LED_PIN, OUTPUT);\
+  pinMode(BUZZER_PIN, OUTPUT);\
+  pinMode(RED_LED_PIN, OUTPUT);\
+\
+  // 1-second startup check: both Red & Green LEDs glow together\
+  digitalWrite(RED_LED_PIN, HIGH);\
+  digitalWrite(GREEN_LED_PIN, HIGH);\
+  digitalWrite(BUZZER_PIN, LOW);\
+  delay(1000);\
+\
+  // Default normal state: Green LED ON, Red LED OFF, Buzzer OFF\
+  digitalWrite(RED_LED_PIN, LOW);\
+  digitalWrite(BUZZER_PIN, LOW);\
+  digitalWrite(GREEN_LED_PIN, HIGH);\
+\
+  Wire.begin(21, 22);\
+  Wire.setClock(100000);\
+\
+  if (mpu.begin(0x68, &Wire)) \{\
+    mpuReady = true;\
+    mpuUseAdafruit = true;\
+    mpuAddr = 0x68;\
+    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);\
+    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);\
+  \} else if (mpu.begin(0x69, &Wire)) \{\
+    mpuReady = true;\
+    mpuUseAdafruit = true;\
+    mpuAddr = 0x69;\
+    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);\
+    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);\
+  \} else \{\
+    for (byte addr : \{0x68, 0x69\}) \{\
+      Wire.beginTransmission(addr);\
+      if (Wire.endTransmission() == 0) \{\
+        mpuAddr = addr;\
+        Wire.beginTransmission(mpuAddr);\
+        Wire.write(0x6B);\
+        Wire.write(0x00);\
+        Wire.endTransmission(true);\
+        delay(50);\
+        mpuReady = true;\
+        mpuUseAdafruit = false;\
+        break;\
+      \}\
+    \}\
+  \}\
+\
+  if (mpuReady) calibrateNormalHead();\
+  lastMotionTime = millis();\
+\
+  if (particleSensor.begin(Wire, I2C_SPEED_STANDARD)) \{\
+    maxReady = true;\
+    particleSensor.setup();\
+    particleSensor.setPulseAmplitudeRed(0x0A);\
+    particleSensor.setPulseAmplitudeGreen(0);\
+  \}\
+\
+  WiFi.mode(WIFI_AP);\
+  WiFi.setSleep(false);\
+  WiFi.softAP(AP_SSID, AP_PASS);\
+\
+  server.on("/", handleRoot);\
+  server.on("/data", handleData);\
+  server.on("/calibrate", handleCalibrate);\
+  server.on("/standby", handleToggleStandby);\
+  server.on("/invert", handleInvertIr);\
+  server.on("/test", handleManualTest);\
+  server.begin();\
+\}\
+\
+void loop() \{\
+  server.handleClient();\
+  unsigned long now = millis();\
+\
+  if (calibrateRequested) \{\
+    calibrateRequested = false;\
+    calibrateNormalHead();\
+  \}\
+\
+  if (autoCalibrateAt > 0 && now >= autoCalibrateAt) \{\
+    autoCalibrateAt = 0;\
+    calibrateNormalHead();\
+  \}\
+\
+  // 1. MAX30102 Heart Rate Detection\
+  if (maxReady) \{\
+    irHeartVal = particleSensor.getIR();\
+    if (irHeartVal < 50000) \{\
+      fingerDetected = false;\
+      beatsPerMinute = 0.0f;\
+      beatAvg = 0;\
+      rateSpot = 0;\
+      for (byte x = 0; x < RATE_SIZE; x++) rates[x] = 0;\
+      lastBeat = now;\
+    \} else \{\
+      fingerDetected = true;\
+      if (checkForBeat(irHeartVal)) \{\
+        long delta = now - lastBeat;\
+        lastBeat = now;\
+        beatsPerMinute = 60.0f / (delta / 1000.0f);\
+        if (beatsPerMinute < 255.0f && beatsPerMinute > 20.0f) \{\
+          rates[rateSpot++] = (byte)beatsPerMinute;\
+          rateSpot %= RATE_SIZE;\
+          int sum = 0;\
+          byte count = 0;\
+          for (byte x = 0; x < RATE_SIZE; x++) \{\
+            if (rates[x] > 0) \{\
+              sum += rates[x];\
+              count++;\
+            \}\
+          \}\
+          if (count > 0) beatAvg = sum / count;\
+        \}\
+      \}\
+    \}\
+  \}\
+\
+  // 2. IR Eye-Blink Sensor (Default: HIGH = eye closed, LOW = eye open / glasses kept on table)\
+  if (now - lastIrCheck >= 30) \{\
+    lastIrCheck = now;\
+    int pinState = digitalRead(IR_PIN);\
+    bool rawClosed = irInvertMode ? (pinState == LOW) : (pinState == HIGH);\
+\
+    if (rawClosed) \{\
+      glassesOnTable = false; // Wake immediately if eye closes\
+      lastMotionTime = now;\
+      if (!eyeClosed) \{\
+        eyeClosed = true;\
+        eyeClosedStart = now;\
+      \}\
+      eyeClosedSec = (now - eyeClosedStart) / 1000.0f;\
+    \} else \{\
+      eyeClosed = false;\
+      eyeClosedStart = 0;\
+      eyeClosedSec = 0.0f;\
+    \}\
+  \}\
+\
+  // 3. MPU6050 Smooth 3D Head Tilt + Auto Table-Standby Detection\
+  if (mpuReady && (now - lastMpuCheck >= 25)) \{\
+    lastMpuCheck = now;\
+    float ax, ay, az;\
+    if (readAccelVector(ax, ay, az)) \{\
+      // Check motion delta to tell if glasses are worn vs sitting motionless on table\
+      float motionDelta = fabsf(ax - prevAx) + fabsf(ay - prevAy) + fabsf(az - prevAz);\
+      prevAx = ax;\
+      prevAy = ay;\
+      prevAz = az;\
+\
+      if (glassesOnTable) \{\
+        // Require deliberate pickup motion to wake from table standby\
+        if (motionDelta > 0.45f) \{\
+          glassesOnTable = false;\
+          lastMotionTime = now;\
+          autoCalibrateAt = now + 1200; // Auto-set 0 deg once placed on head\
+        \}\
+      \} else \{\
+        if (motionDelta > 0.16f) \{\
+          lastMotionTime = now;\
+        \} else if (autoStandbyEnabled && !eyeClosed && (now - lastMotionTime > TABLE_STANDBY_DELAY_MS)) \{\
+          glassesOnTable = true;\
+        \}\
+      \}\
+\
+      // Smooth 3D gravity vector angle (0.0 to 180.0 deg)\
+      filtX = 0.75f * filtX + 0.25f * ax;\
+      filtY = 0.75f * filtY + 0.25f * ay;\
+      filtZ = 0.75f * filtZ + 0.25f * az;\
+\
+      float mag = sqrtf(filtX * filtX + filtY * filtY + filtZ * filtZ);\
+      if (mag > 0.001f) \{\
+        float ux = filtX / mag;\
+        float uy = filtY / mag;\
+        float uz = filtZ / mag;\
+\
+        float dot = constrain(baseX * ux + baseY * uy + baseZ * uz, -1.0f, 1.0f);\
+        float rawAngle = acosf(dot) * 180.0f / PI;\
+\
+        smoothTilt = 0.70f * smoothTilt + 0.30f * rawAngle;\
+        headTiltDeg = (smoothTilt < 1.2f) ? 0.0f : smoothTilt;\
+      \}\
+    \}\
+  \}\
+\
+  // 4. LED & Buzzer Rules:\
+  // - Glasses kept on table (glassesOnTable): No buzzer, no red LED, Green LED ON\
+  // - Eye closed: Red LED ON instantly; Buzzer ON after 3.0 seconds\
+  // - Head tilt > 45 deg (while wearing): Red LED ON & Buzzer ON immediately\
+  // - Everything normal: Green LED ON, Red LED OFF, Buzzer OFF\
+  bool eyeOver3Sec  = (eyeClosed && ((now - eyeClosedStart) > EYE_CLOSED_LIMIT_MS));\
+  bool headOver45   = (mpuReady && !glassesOnTable && (headTiltDeg > HEAD_TILT_LIMIT_DEG));\
+  bool manualActive = (now < manualTestUntil);\
+\
+  redLedOn   = (eyeClosed || headOver45 || manualActive);\
+  buzzerOn   = (eyeOver3Sec || headOver45 || manualActive);\
+  greenLedOn = !redLedOn;\
+\
+  if (eyeOver3Sec && headOver45) \{\
+    systemStatus = "WARNING! EYE CLOSED > 3s & HEAD TILT > 45 DEG";\
+  \} else if (eyeOver3Sec) \{\
+    systemStatus = "WARNING! EYE CLOSED > 3s (RED LED + BUZZER ON)";\
+  \} else if (headOver45) \{\
+    systemStatus = "WARNING! HEAD TILT > 45 DEG (RED LED + BUZZER ON)";\
+  \} else if (eyeClosed) \{\
+    systemStatus = "EYE CLOSED - RED LED ON (BUZZER IN 3s)";\
+  \} else if (manualActive) \{\
+    systemStatus = "MANUAL TEST - RED LED + BUZZER ON";\
+  \} else if (glassesOnTable) \{\
+    systemStatus = "GLASSES ON TABLE - STANDBY (GREEN LED ON)";\
+  \} else \{\
+    systemStatus = "SAFE - NORMAL (GREEN LED ON)";\
+  \}\
+\
+  digitalWrite(RED_LED_PIN,   redLedOn   ? HIGH : LOW);\
+  digitalWrite(BUZZER_PIN,    buzzerOn   ? HIGH : LOW);\
+  digitalWrite(GREEN_LED_PIN, greenLedOn ? HIGH : LOW);\
+\}}
